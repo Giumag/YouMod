@@ -1,11 +1,13 @@
 name: Build IPA with tweaks
 on:
+  schedule:
+    - cron: '17 */3 * * *'
   workflow_dispatch:
     inputs:
       repo:
         description: 'Repository to build from'
         required: true
-        default: 'Tonwalter888/YouMod'
+        default: 'Giumag/YouMod'
 
       branch:
         description: 'Branch to build from'
@@ -15,7 +17,7 @@ on:
       ipa_url:
         description: "URL to the decrypted IPA file"
         default: ""
-        required: true
+        required: false
         type: string
 
       display_name:
@@ -98,17 +100,20 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build IPA with tweaks
+    if: github.event_name != 'schedule' || github.ref == 'refs/heads/main'
     runs-on: macos-latest
+    timeout-minutes: 90
     permissions:
       contents: write
 
     steps:
       - name: Hide Sensitive Inputs
+        if: github.event_name == 'workflow_dispatch'
         uses: levibostian/action-hide-sensitive-inputs@v1
         with:
           exclude_inputs: bundle_id,display_name,youpip,ytuhd,ryd,abconfig,ytweaks,youslider,gonerino,demc,volboost,repo,branch,youquality
@@ -125,13 +130,68 @@ jobs:
           megadl --no-progress --path youtube.ipa "$IPA_URL"
 
       - name: Download IPA from direct URL
-        if: ${{ !startsWith(inputs.ipa_url, 'https://mega.nz/') }}
+        if: ${{ inputs.ipa_url != '' && !startsWith(inputs.ipa_url, 'https://mega.nz/') }}
         env:
           IPA_URL: ${{ inputs.ipa_url }}
         run: |
           wget "$IPA_URL" --quiet --no-verbose -O youtube.ipa
 
+
+      - name: Resolve latest available YouTube IPA
+        id: arm
+        if: inputs.ipa_url == ''
+        env:
+          SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo || github.repository }}
+          REF: ${{ inputs.branch || 'main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SESSION_TOKEN" || { echo "::error::Missing SESSION_TOKEN"; exit 1; }
+          base=https://armconverter.com/decryptedappstore
+          referer='https://armconverter.com/store/us/app/youtube-watch-listen-stream/id544007664?bundleId=com.google.ios.youtube'
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          request() {
+            local code
+            code="$(curl -sS --connect-timeout 15 --max-time 60 --cookie "session=$SESSION_TOKEN" -H "Referer: $referer" -H 'Accept: application/json' -o "$1" -w '%{http_code}' "${@:2}")"
+            if [[ "$code" != 200 ]]; then
+              echo "::error::ARMConverter HTTP $code (check session if 401/403)"
+              return 1
+            fi
+          }
+          request "$tmp/versions" -X POST "$base/versions/544007664/0?country=us"
+          version="$(python3 -c 'import json,sys,re; a=json.load(open(sys.argv[1]))["versions"]; v=[str(x["ver"]) for x in a if x.get("exists") is True and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+",str(x.get("ver","")))]; print(max(v,key=lambda s:tuple(map(int,s.split(".")))) if v else "")' "$tmp/versions")"
+          test -n "$version" || { echo "::error::No available YouTube version"; exit 1; }
+          endpoint="$base/download/544007664/com.google.ios.youtube/$version"
+          request "$tmp/info" "$endpoint/info"
+          jq -e '.available == true' "$tmp/info" >/dev/null
+          revision="$(gh api "repos/$REPO/commits/$REF" --jq .sha)"
+          tag="auto-youtube-$version-${revision:0:12}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > "$tmp/release" 2>"$tmp/gh-error"; then
+              if jq -e '.isDraft == false and any(.assets[]; (.name | endswith(".ipa")) and .size > 0)' "$tmp/release" >/dev/null; then
+                echo "Already published $tag"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            elif ! grep -qi 'release not found' "$tmp/gh-error"; then
+              echo "::error::Unable to check existing release"
+              exit 1
+            fi
+          fi
+          request "$tmp/prepare" -X POST "$endpoint/prepare"
+          token="$(jq -er 'select(.success == true and .available == true) | .token | select(type == "string" and length > 0)' "$tmp/prepare")"
+          echo "::add-mask::$token"
+          curl -fsS -L --connect-timeout 15 --max-time 900 --cookie "session=$SESSION_TOKEN" -H "Referer: $referer" --get --data-urlencode "token=$token" "$endpoint" -o youtube.ipa
+          unset token
+
       - name: Validate IPA
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           file_type=$(file --mime-type -b youtube.ipa)
 
@@ -140,25 +200,47 @@ jobs:
             exit 1
           fi
 
-      - name: Get YouTube Version 
+      - name: Get YouTube Version
+        if: ${{ steps.arm.outputs.skip != 'true' }}
+        env:
+          EXPECTED_VERSION: ${{ steps.arm.outputs.version }}
         run: |
-          unzip -q youtube.ipa -d ytextracted
-          echo "YT_VERSION=$(grep -A 1 '<key>CFBundleVersion</key>' ytextracted/Payload/YouTube.app/Info.plist | grep '<string>' | awk -F'[><]' '{print $3}')" >> $GITHUB_ENV
+          python3 - <<'PY'
+          import os, plistlib, re, zipfile
+          with zipfile.ZipFile("youtube.ipa") as z:
+              if z.testzip() is not None:
+                  raise SystemExit("Corrupt IPA")
+              paths = [p for p in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", p)]
+              if len(paths) != 1:
+                  raise SystemExit("Unexpected app layout")
+              info = plistlib.loads(z.read(paths[0]))
+          version = info["CFBundleShortVersionString"]
+          if info["CFBundleIdentifier"] != "com.google.ios.youtube" or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+              raise SystemExit("Unexpected YouTube identity")
+          expected = os.environ.get("EXPECTED_VERSION")
+          if expected and version != expected:
+              raise SystemExit("Downloaded version does not match ARM catalog")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("YT_VERSION=" + version + "\n")
+          PY
 
       - name: Install Dependencies
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: brew install make ldid
 
       - name: Install Go
-        if: ${{ inputs.gonerino }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.gonerino)) }}
         run: brew install go
 
       - name: Set PATH Environment Variables
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
           echo "THEOS=${{ github.workspace }}/theos" >> $GITHUB_ENV
 
       # Original from YTweaks
       - name: Get tweaks commit
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           get_commit_hash() {
             local repo_url=$1
@@ -167,6 +249,7 @@ jobs:
           echo "THEOS_COMMIT=$(get_commit_hash "https://github.com/roothide/theos")" >> $GITHUB_ENV
 
       - name: Cache Theos
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         id: cache-theos
         uses: actions/cache@v6
         with:
@@ -174,7 +257,7 @@ jobs:
           key: 26.5-SDK-${{ env.THEOS_COMMIT }}
 
       - name: Setup Theos
-        if: ${{ steps.cache-theos.outputs.cache-hit != 'true' }}
+        if: ${{ steps.arm.outputs.skip != 'true' && (steps.cache-theos.outputs.cache-hit != 'true') }}
         run: |
             git clone --quiet --depth=1 --recurse-submodules https://github.com/roothide/theos.git
             git clone --quiet --depth=1 -n --filter=tree:0 https://github.com/Tonwalter888/iOS-SDKs.git
@@ -186,6 +269,7 @@ jobs:
             git checkout a623700
             
       - name: Clone headers
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           if [ ! -d "$THEOS/include/YouTubeHeader" ]; then
             git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
@@ -195,7 +279,7 @@ jobs:
             cd ${{ github.workspace }}
           fi
           
-          if [ "${{ inputs.demc }}" = "true" ]; then
+          if [ "${{ (github.event_name == 'schedule' || inputs.demc) }}" = "true" ]; then
             rm -fr "$THEOS/include/YTHeaders"
             cp -r "$THEOS/include/YouTubeHeader" "$THEOS/include/YTHeaders"
           fi
@@ -209,19 +293,23 @@ jobs:
           fi
 
       - name: Fix Theos od broken pipe issue
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: sed -i '' 's/od -c "$i" | head/od -c "$i" 2>\/dev\/null | head/g' $THEOS/bin/convert_xml_plist.sh || true
 
       - name: Install cyan and tbd
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: pipx install https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
 
       - name: Checkout YouMod
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.repo }}
-          ref: ${{ inputs.branch }}
+          repository: ${{ inputs.repo || github.repository }}
+          ref: ${{ steps.arm.outputs.revision || inputs.branch || 'main' }}
           path: YouMod
 
       - name: Clone Open in YouTube (Safari Extension)
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension.git
           cd OpenYouTubeSafariExtension
@@ -230,62 +318,65 @@ jobs:
           mv *.appex ${{ github.workspace }}
 
       - name: Clone YouPiP
-        if: ${{ inputs.youpip }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.youpip)) }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/YouPiP.git
     
       - name: Clone YTUHD
-        if: ${{ inputs.ytuhd }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ytuhd)) }}
         run: git clone --quiet --depth=1 --recurse-submodules https://github.com/PoomSmart/YTUHD.git
            
       - name: Clone Return-YouTube-Dislikes
-        if: ${{ inputs.ryd }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ryd)) }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/Return-YouTube-Dislikes.git
 
       - name: Clone YouGroupSettings
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/YouGroupSettings.git
            
       - name: Clone YTVideoOverlay
-        if: ${{ inputs.youpip || inputs.ytuhd || inputs.youquality }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.youpip) || (github.event_name == 'schedule' || inputs.ytuhd) || inputs.youquality) }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/YTVideoOverlay.git
           
       - name: Clone YTABConfig
-        if: ${{ inputs.abconfig }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.abconfig)) }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/YTABConfig.git
 
       - name: Clone UncappedAVPlayer
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/UncappedAVPlayer.git
 
       - name: Clone DontEatMyContent
-        if: ${{ inputs.demc }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.demc)) }}
         run: git clone --quiet --depth=1 https://github.com/therealFoxster/DontEatMyContent.git
 
       - name: Clone YouSlider
-        if: ${{ inputs.youslider }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.youslider)) }}
         run: |
           git clone --quiet --depth=1 https://github.com/PoomSmart/YouSlider.git
           wget --no-verbose --quiet https://github.com/Tonwalter888/Tonwalter888.github.io/raw/refs/heads/main/debs/alderis.deb
 
       - name: Clone YTweaks
-        if: ${{ inputs.ytweaks }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ytweaks)) }}
         run: git clone --quiet --depth=1 https://github.com/fosterbarnes/YTweaks.git
 
       - name: Clone Gonerino
-        if: ${{ inputs.gonerino }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.gonerino)) }}
         run: git clone --quiet --depth=1 https://github.com/castdrian/Gonerino.git
 
       - name: Clone youtube-native-share
-        if: ${{ inputs.ytshare }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ytshare)) }}
         run: git clone --quiet --depth=1 https://github.com/jkhsjdhjs/youtube-native-share.git
 
       - name: Clone VolumeBoostYT
-        if: ${{ inputs.volboost }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.volboost)) }}
         run: git clone --quiet --depth=1 https://github.com/VasirakCalgux/VolumeBoostYT.git
 
       - name: Clone YouQuality
-        if: ${{ inputs.youquality }}
+        if: ${{ steps.arm.outputs.skip != 'true' && (inputs.youquality) }}
         run: git clone --quiet --depth=1 https://github.com/PoomSmart/YouQuality.git
 
       - name: Build YouMod
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           cd YouMod
           echo "YOUMOD_VERSION=$(grep '^Version:' control | cut -d ' ' -f2)" >> $GITHUB_ENV
@@ -293,14 +384,14 @@ jobs:
           mv packages/*.deb ${{ github.workspace }}/youmod.deb
         
       - name: Build YouPiP
-        if: ${{ inputs.youpip }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.youpip)) }}
         run: |
           cd YouPiP
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/youpip.deb
 
       - name: Build YTUHD
-        if: ${{ inputs.ytuhd }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ytuhd)) }}
         run: |
           cd YTUHD
           brew install meson ninja
@@ -309,68 +400,70 @@ jobs:
           mv packages/*.deb ${{ github.workspace }}/ytuhd.deb
 
       - name: Build Return-YouTube-Dislikes
-        if: ${{ inputs.ryd }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ryd)) }}
         run: |
           cd Return-YouTube-Dislikes
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/ryd.deb
 
       - name: Build YouGroupSettings
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           cd YouGroupSettings
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/ygs.deb
 
       - name: Build YTVideoOverlay
-        if: ${{ inputs.youpip || inputs.ytuhd || inputs.youquality }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.youpip) || (github.event_name == 'schedule' || inputs.ytuhd) || inputs.youquality) }}
         run: |
           cd YTVideoOverlay
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/ytvo.deb
 
       - name: Build YTABConfig
-        if: ${{ inputs.abconfig }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.abconfig)) }}
         run: |
           cd YTABConfig
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/ytabconfig.deb
 
       - name: Build UncappedAVPlayer
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           cd UncappedAVPlayer
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64
           mv packages/*.deb ${{ github.workspace }}/uncapavplayer.deb
 
       - name: Build DontEatMyContent
-        if: ${{ inputs.demc }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.demc)) }}
         run: |
           cd DontEatMyContent
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/demc.deb
 
       - name: Build YouSlider
-        if: ${{ inputs.youslider }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.youslider)) }}
         run: |
           cd YouSlider
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/youslider.deb
 
       - name: Build YTweaks
-        if: ${{ inputs.ytweaks }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ytweaks)) }}
         run: |
           cd YTweaks
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/ytweaks.deb
           
       - name: Build Gonerino
-        if: ${{ inputs.gonerino }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.gonerino)) }}
         run: |
           cd Gonerino
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/gonerino.deb
 
       - name: Build youtube-native-share
-        if: ${{ inputs.ytshare }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.ytshare)) }}
         run: |
           cd youtube-native-share
           git clone --quiet --depth=1 https://github.com/protocolbuffers/protobuf.git
@@ -378,20 +471,24 @@ jobs:
           mv packages/*.deb ${{ github.workspace }}/ytnativeshare.deb
 
       - name: Build VolumeBoostYT
-        if: ${{ inputs.volboost }}
+        if: ${{ steps.arm.outputs.skip != 'true' && ((github.event_name == 'schedule' || inputs.volboost)) }}
         run: |
           cd VolumeBoostYT
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64
           mv packages/*.deb ${{ github.workspace }}/volboostyt.deb
 
       - name: Build YouQuality
-        if: ${{ inputs.youquality }}
+        if: ${{ steps.arm.outputs.skip != 'true' && (inputs.youquality) }}
         run: |
           cd YouQuality
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mv packages/*.deb ${{ github.workspace }}/youquality.deb
           
       - name: Inject Tweaks Into IPA
+        if: ${{ steps.arm.outputs.skip != 'true' }}
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name || 'YouTube' }}
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.google.ios.youtube' }}
         run: |
           tweaks="OpenYouTubeSafariExtension.appex"
 
@@ -399,24 +496,34 @@ jobs:
             tweaks="$tweaks $f"
           done
           
-          cyan -i youtube.ipa -o YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa -uwef $tweaks -n "${{ inputs.display_name }}" -b ${{ inputs.bundle_id }}
+          cyan -i youtube.ipa -o YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa -uwef $tweaks -n "$DISPLAY_NAME" -b "$BUNDLE_ID"
 
-      - name: Create a Draft Release
+      - name: Validate generated IPA
+        if: ${{ steps.arm.outputs.skip != 'true' }}
+        run: unzip -tq "YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa"
+
+      - name: Publish IPA Release
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: youmod-ipa${{ github.run_number }}
+          tag_name: ${{ github.event_name == 'schedule' && steps.arm.outputs.tag || format('youmod-ipa{0}', github.run_number) }}
+          target_commitish: ${{ github.sha }}
           name: YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }} (${{ github.run_number }}) 
           files: YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa
-          draft: true
+          draft: false
+          fail_on_unmatched_files: true
 
       - name: Job Summary - Build Complete
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           echo -e '### 🛠️ Build IPA with tweaks Complete!' >> $GITHUB_STEP_SUMMARY
 
-      - name: Job Summary - Output the Draft Release Link
+      - name: Job Summary - Output the Release Link
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
-          echo -e '### 🚀 Draft Release\n\nDraft release has been created successfully! You can view your release here: https://github.com/${{ github.repository }}/releases' >> $GITHUB_STEP_SUMMARY     
+          echo -e '### 🚀 Release\n\nRelease has been created successfully! You can view your release here: https://github.com/${{ github.repository }}/releases' >> $GITHUB_STEP_SUMMARY     
           
       - name: Job Summary - Cleanup
+        if: ${{ steps.arm.outputs.skip != 'true' }}
         run: |
           echo -e '### 🧹 Cleanup\n\nYou can remove previous GitHub Actions run here: https://github.com/${{ github.repository }}/actions/workflows/delete-old-workflows-run.yml And if you want to delelte old draft releases you have then here: https://github.com/${{ github.repository }}/actions/workflows/delete-old-draft-releases.yml' >> $GITHUB_STEP_SUMMARY
