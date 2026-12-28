@@ -486,6 +486,9 @@ jobs:
           
       - name: Inject Tweaks Into IPA
         if: ${{ steps.arm.outputs.skip != 'true' }}
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name || 'YouTube' }}
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.google.ios.youtube' }}
         run: |
           tweaks="OpenYouTubeSafariExtension.appex"
 
@@ -493,7 +496,7 @@ jobs:
             tweaks="$tweaks $f"
           done
           
-          cyan -i youtube.ipa -o YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa -uwef $tweaks -n "${{ inputs.display_name || 'YouTube' }}" -b ${{ inputs.bundle_id || 'com.google.ios.youtube' }}
+          cyan -i youtube.ipa -o YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa -uwef $tweaks -n "$DISPLAY_NAME" -b "$BUNDLE_ID"
 
       - name: Validate generated IPA
         if: ${{ steps.arm.outputs.skip != 'true' }}
@@ -503,7 +506,8 @@ jobs:
         if: ${{ steps.arm.outputs.skip != 'true' }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.arm.outputs.tag || format('youmod-ipa{0}', github.run_number) }}
+          tag_name: ${{ github.event_name == 'schedule' && steps.arm.outputs.tag || format('youmod-ipa{0}', github.run_number) }}
+          target_commitish: ${{ github.sha }}
           name: YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }} (${{ github.run_number }}) 
           files: YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa
           draft: false
